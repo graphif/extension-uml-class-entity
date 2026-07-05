@@ -99,11 +99,11 @@ function calcUmlLayout(data: UmlData): SectionLayout {
   const { className, attributes, methods, classType, fontFamily } = data;
   const lh = FONT_SIZE * LINE_HEIGHT;
   const annotationLh = ANNOTATION_FONT_SIZE * LINE_HEIGHT;
+  const memberLh = ANNOTATION_FONT_SIZE * LINE_HEIGHT; // 属性/方法区行高
 
   const classNameW = measureTextWidth(className || "Class", FONT_SIZE, fontFamily);
-  const attrW = attributes ? measureTextWidth(attributes, FONT_SIZE, fontFamily) : 0;
-  const methodW = methods ? measureTextWidth(methods, FONT_SIZE, fontFamily) : 0;
-
+  const attrW = attributes ? measureTextWidth(attributes, ANNOTATION_FONT_SIZE, fontFamily) : 0;
+  const methodW = methods ? measureTextWidth(methods, ANNOTATION_FONT_SIZE, fontFamily) : 0;
   let annotationW = 0;
   if (classType === "interface") {
     annotationW = measureTextWidth("<<interface>>", ANNOTATION_FONT_SIZE, fontFamily);
@@ -122,12 +122,12 @@ function calcUmlLayout(data: UmlData): SectionLayout {
 
   const attrLines = lineCount(attributes);
   const attributesH = attrLines > 0
-    ? Math.ceil(attrLines * lh + NODE_PADDING * 2)
+    ? Math.ceil(attrLines * memberLh + NODE_PADDING * 2)
     : Math.ceil(EMPTY_SECTION_HEIGHT + NODE_PADDING);
 
   const methodLines = lineCount(methods);
   const methodsH = methodLines > 0
-    ? Math.ceil(methodLines * lh + NODE_PADDING * 2)
+    ? Math.ceil(methodLines * memberLh + NODE_PADDING * 2)
     : Math.ceil(EMPTY_SECTION_HEIGHT + NODE_PADDING);
 
   const totalH = classNameH + attributesH + methodsH;
@@ -136,7 +136,12 @@ function calcUmlLayout(data: UmlData): SectionLayout {
 
 // ── 渲染函数 ──────────────────────────────────────────────────────────────────
 
-async function renderUmlClass(data: any): Promise<ImageBitmap> {
+/**
+ * pixelRatio = camera.scale × devicePixelRatio，由主程序传入。
+ * 用它放大 OffscreenCanvas 分辨率，drawImage 时再缩回世界尺寸，
+ * 从而在任意缩放级别下保持清晰。
+ */
+async function renderUmlClass(data: any, pixelRatio = 1): Promise<ImageBitmap> {
   const className: string = data.className ?? "Class";
   const attributes: string = data.attributes ?? "";
   const methods: string = data.methods ?? "";
@@ -144,12 +149,22 @@ async function renderUmlClass(data: any): Promise<ImageBitmap> {
   const borderColor: string = data.borderColor ?? "#cccccc";
   const fontFamily: string = data.fontFamily ?? "sans-serif";
 
+  // 限制最大分辨率倍数，避免内存过大
+  const pr = Math.min(Math.max(pixelRatio, 1), 8);
+
   const umlData: UmlData = { className, attributes, methods, classType, borderColor, fontFamily };
   const layout = calcUmlLayout(umlData);
   const { classNameH, attributesH, totalW, totalH } = layout;
 
-  const canvas = new OffscreenCanvas(totalW, totalH);
+  // 以 pr 倍分辨率渲染
+  const canvasW = Math.ceil(totalW * pr);
+  const canvasH = Math.ceil(totalH * pr);
+  const canvas = new OffscreenCanvas(canvasW, canvasH);
   const ctx = canvas.getContext("2d") as OffscreenCanvasRenderingContext2D;
+
+  // 整体缩放，让后续所有坐标仍用世界单位书写
+  ctx.scale(pr, pr);
+
   const lh = FONT_SIZE * LINE_HEIGHT;
   const annotationLh = ANNOTATION_FONT_SIZE * LINE_HEIGHT;
   const half = BORDER_WIDTH / 2;
@@ -217,26 +232,24 @@ async function renderUmlClass(data: any): Promise<ImageBitmap> {
 
   // 属性
   if (attributes && attributes.trim()) {
-    ctx.font = `${FONT_SIZE}px ${fontFamily}`;
+    ctx.font = `${ANNOTATION_FONT_SIZE}px ${fontFamily}`;
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
     const lines = attributes.split("\n");
+    const memberLh = ANNOTATION_FONT_SIZE * LINE_HEIGHT;
     const startY = classNameH + NODE_PADDING;
-    for (let i = 0; i < lines.length; i++) {
-      ctx.fillText(lines[i], NODE_PADDING, startY + i * lh);
-    }
+    for (let i = 0; i < lines.length; i++) ctx.fillText(lines[i], NODE_PADDING, startY + i * memberLh);
   }
 
   // 方法
   if (methods && methods.trim()) {
-    ctx.font = `${FONT_SIZE}px ${fontFamily}`;
+    ctx.font = `${ANNOTATION_FONT_SIZE}px ${fontFamily}`;
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
     const lines = methods.split("\n");
+    const memberLh = ANNOTATION_FONT_SIZE * LINE_HEIGHT;
     const startY = classNameH + attributesH + NODE_PADDING;
-    for (let i = 0; i < lines.length; i++) {
-      ctx.fillText(lines[i], NODE_PADDING, startY + i * lh);
-    }
+    for (let i = 0; i < lines.length; i++) ctx.fillText(lines[i], NODE_PADDING, startY + i * memberLh);
   }
 
   return createImageBitmap(canvas);
@@ -476,4 +489,3 @@ await prg.keybinds_register(
 );
 
 export {};
-
