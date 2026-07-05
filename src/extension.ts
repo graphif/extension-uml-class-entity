@@ -2,6 +2,8 @@
 
 /** 默认字体大小 */
 const FONT_SIZE = 32;
+/** 标注文字大小（<<interface>> / {abstract}） */
+const ANNOTATION_FONT_SIZE = 22;
 /** 内边距 */
 const NODE_PADDING = 14;
 /** 圆角半径 */
@@ -17,9 +19,15 @@ const DOUBLE_CLICK_MS = 400;
 /** 空区域的最小高度（半行文字高度） */
 const EMPTY_SECTION_HEIGHT = (FONT_SIZE * LINE_HEIGHT) / 2;
 
-// ── 主题色获取 ────────────────────────────────────────────────────────────────
+/** 类型：普通类 / 抽象类 / 接口 */
+type ClassType = "normal" | "abstract" | "interface";
 
-async function getStageObjectBorderColor(): Promise<string> {
+// ── 主题色 & 字体缓存（避免每次操作都跨线程请求，减少延迟） ──────────────────
+
+let cachedBorderColor = "#cccccc";
+let cachedFontFamily = "sans-serif";
+
+async function refreshCache(): Promise<void> {
   try {
     const theme = await prg.settings_getGlobal("theme");
     const url = `/themes/${theme}.pg-theme`;
@@ -27,24 +35,26 @@ async function getStageObjectBorderColor(): Promise<string> {
     if (response.ok) {
       const text = await response.text();
       const match = text.match(/StageObjectBorder:\s*["']?([^"'\n]+)["']?/);
-      if (match) return match[1].trim();
+      if (match) { cachedBorderColor = match[1].trim(); }
+    } else {
+      throw new Error("theme fetch failed");
     }
-  } catch { /* ignore */ }
-  try {
-    const themeMode = await prg.settings_getGlobal("themeMode");
-    return themeMode === "light" ? "#333333" : "#cccccc";
   } catch {
-    return "#cccccc";
+    try {
+      const themeMode = await prg.settings_getGlobal("themeMode");
+      cachedBorderColor = themeMode === "light" ? "#333333" : "#cccccc";
+    } catch { /* keep default */ }
   }
-}
-
-async function getDefaultFontFamily(): Promise<string> {
   try {
     const font = await prg.settings_getGlobal("defaultFontFamily");
-    if (font && typeof font === "string" && font.trim()) return font.trim();
-  } catch { /* ignore */ }
-  return "sans-serif";
+    if (font && typeof font === "string" && font.trim()) {
+      cachedFontFamily = font.trim();
+    }
+  } catch { /* keep default */ }
 }
+
+// 初始化时刷新一次缓存
+await refreshCache();
 
 // ── 文字测量工具 ──────────────────────────────────────────────────────────────
 
@@ -70,53 +80,57 @@ function lineCount(text: string): number {
 
 interface UmlData {
   className: string;
-  attributes: string;  // 多行文本，每行一个属性
-  methods: string;     // 多行文本，每行一个方法
+  attributes: string;
+  methods: string;
+  classType: ClassType;
   borderColor: string;
   fontFamily: string;
 }
 
 interface SectionLayout {
-  /** 类名区域高度 */
   classNameH: number;
-  /** 属性区域高度 */
   attributesH: number;
-  /** 方法区域高度 */
   methodsH: number;
-  /** 总宽度 */
   totalW: number;
-  /** 总高度 */
   totalH: number;
 }
 
 function calcUmlLayout(data: UmlData): SectionLayout {
-  const { className, attributes, methods, fontFamily } = data;
+  const { className, attributes, methods, classType, fontFamily } = data;
   const lh = FONT_SIZE * LINE_HEIGHT;
+  const annotationLh = ANNOTATION_FONT_SIZE * LINE_HEIGHT;
 
-  // 计算各区域宽度需求
   const classNameW = measureTextWidth(className || "Class", FONT_SIZE, fontFamily);
   const attrW = attributes ? measureTextWidth(attributes, FONT_SIZE, fontFamily) : 0;
   const methodW = methods ? measureTextWidth(methods, FONT_SIZE, fontFamily) : 0;
 
-  const totalW = Math.max(MIN_WIDTH, Math.ceil(Math.max(classNameW, attrW, methodW) + NODE_PADDING * 2));
+  let annotationW = 0;
+  if (classType === "interface") {
+    annotationW = measureTextWidth("<<interface>>", ANNOTATION_FONT_SIZE, fontFamily);
+  } else if (classType === "abstract") {
+    annotationW = measureTextWidth("{abstract}", ANNOTATION_FONT_SIZE, fontFamily);
+  }
 
-  // 类名区域：单行居中
-  const classNameH = Math.ceil(lh + NODE_PADDING * 2);
+  const totalW = Math.max(MIN_WIDTH, Math.ceil(Math.max(classNameW, attrW, methodW, annotationW) + NODE_PADDING * 2));
 
-  // 属性区域
+  let classNameH: number;
+  if (classType === "normal") {
+    classNameH = Math.ceil(lh + NODE_PADDING * 2);
+  } else {
+    classNameH = Math.ceil(annotationLh + lh + NODE_PADDING * 2);
+  }
+
   const attrLines = lineCount(attributes);
   const attributesH = attrLines > 0
     ? Math.ceil(attrLines * lh + NODE_PADDING * 2)
     : Math.ceil(EMPTY_SECTION_HEIGHT + NODE_PADDING);
 
-  // 方法区域
   const methodLines = lineCount(methods);
   const methodsH = methodLines > 0
     ? Math.ceil(methodLines * lh + NODE_PADDING * 2)
     : Math.ceil(EMPTY_SECTION_HEIGHT + NODE_PADDING);
 
   const totalH = classNameH + attributesH + methodsH;
-
   return { classNameH, attributesH, methodsH, totalW, totalH };
 }
 
@@ -126,23 +140,24 @@ async function renderUmlClass(data: any): Promise<ImageBitmap> {
   const className: string = data.className ?? "Class";
   const attributes: string = data.attributes ?? "";
   const methods: string = data.methods ?? "";
+  const classType: ClassType = data.classType ?? "normal";
   const borderColor: string = data.borderColor ?? "#cccccc";
   const fontFamily: string = data.fontFamily ?? "sans-serif";
 
-  const umlData: UmlData = { className, attributes, methods, borderColor, fontFamily };
+  const umlData: UmlData = { className, attributes, methods, classType, borderColor, fontFamily };
   const layout = calcUmlLayout(umlData);
-  const { classNameH, attributesH, methodsH, totalW, totalH } = layout;
+  const { classNameH, attributesH, totalW, totalH } = layout;
 
   const canvas = new OffscreenCanvas(totalW, totalH);
   const ctx = canvas.getContext("2d") as OffscreenCanvasRenderingContext2D;
   const lh = FONT_SIZE * LINE_HEIGHT;
+  const annotationLh = ANNOTATION_FONT_SIZE * LINE_HEIGHT;
   const half = BORDER_WIDTH / 2;
-
-  // ── 绘制外边框（圆角矩形） ──
   const rw = totalW - BORDER_WIDTH;
   const rh = totalH - BORDER_WIDTH;
   const r = Math.min(NODE_ROUNDED_RADIUS, rw / 2, rh / 2);
 
+  // 外边框
   ctx.beginPath();
   ctx.moveTo(half + r, half);
   ctx.lineTo(half + rw - r, half);
@@ -158,61 +173,74 @@ async function renderUmlClass(data: any): Promise<ImageBitmap> {
   ctx.lineWidth = BORDER_WIDTH;
   ctx.stroke();
 
-  // ── 绘制第一条分隔线（类名 / 属性之间） ──
-  const line1Y = classNameH;
+  // 分隔线1
   ctx.beginPath();
-  ctx.moveTo(half, line1Y);
-  ctx.lineTo(half + rw, line1Y);
-  ctx.strokeStyle = borderColor;
-  ctx.lineWidth = BORDER_WIDTH;
+  ctx.moveTo(half, classNameH);
+  ctx.lineTo(half + rw, classNameH);
   ctx.stroke();
 
-  // ── 绘制第二条分隔线（属性 / 方法之间） ──
-  const line2Y = classNameH + attributesH;
+  // 分隔线2
   ctx.beginPath();
-  ctx.moveTo(half, line2Y);
-  ctx.lineTo(half + rw, line2Y);
-  ctx.strokeStyle = borderColor;
-  ctx.lineWidth = BORDER_WIDTH;
+  ctx.moveTo(half, classNameH + attributesH);
+  ctx.lineTo(half + rw, classNameH + attributesH);
   ctx.stroke();
 
   ctx.fillStyle = borderColor;
-  ctx.font = `${FONT_SIZE}px ${fontFamily}`;
+  const cx = totalW / 2;
 
-  // ── 绘制类名（居中） ──
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText(className || "Class", totalW / 2, classNameH / 2);
+  // 类名区域
+  if (classType === "normal") {
+    ctx.font = `${FONT_SIZE}px ${fontFamily}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(className || "Class", cx, classNameH / 2);
+  } else if (classType === "interface") {
+    const annotationCy = NODE_PADDING + annotationLh / 2;
+    const classNameCy = NODE_PADDING + annotationLh + lh / 2;
+    ctx.font = `${ANNOTATION_FONT_SIZE}px ${fontFamily}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("<<interface>>", cx, annotationCy);
+    ctx.font = `${FONT_SIZE}px ${fontFamily}`;
+    ctx.fillText(className || "Class", cx, classNameCy);
+  } else {
+    // abstract
+    const classNameCy = NODE_PADDING + lh / 2;
+    const annotationCy = NODE_PADDING + lh + annotationLh / 2;
+    ctx.font = `italic ${FONT_SIZE}px ${fontFamily}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(className || "Class", cx, classNameCy);
+    ctx.font = `${ANNOTATION_FONT_SIZE}px ${fontFamily}`;
+    ctx.fillText("{abstract}", cx, annotationCy);
+  }
 
-  // ── 绘制属性（左对齐） ──
+  // 属性
   if (attributes && attributes.trim()) {
+    ctx.font = `${FONT_SIZE}px ${fontFamily}`;
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
-    const attrLines = attributes.split("\n");
-    const attrStartY = classNameH + NODE_PADDING;
-    for (let i = 0; i < attrLines.length; i++) {
-      ctx.fillText(attrLines[i], NODE_PADDING, attrStartY + i * lh);
+    const lines = attributes.split("\n");
+    const startY = classNameH + NODE_PADDING;
+    for (let i = 0; i < lines.length; i++) {
+      ctx.fillText(lines[i], NODE_PADDING, startY + i * lh);
     }
   }
 
-  // ── 绘制方法（左对齐） ──
+  // 方法
   if (methods && methods.trim()) {
+    ctx.font = `${FONT_SIZE}px ${fontFamily}`;
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
-    const methodLines = methods.split("\n");
-    const methodStartY = classNameH + attributesH + NODE_PADDING;
-    for (let i = 0; i < methodLines.length; i++) {
-      ctx.fillText(methodLines[i], NODE_PADDING, methodStartY + i * lh);
+    const lines = methods.split("\n");
+    const startY = classNameH + attributesH + NODE_PADDING;
+    for (let i = 0; i < lines.length; i++) {
+      ctx.fillText(lines[i], NODE_PADDING, startY + i * lh);
     }
   }
 
   return createImageBitmap(canvas);
 }
-
-// ── 获取初始值 ────────────────────────────────────────────────────────────────
-
-const initialBorderColor = await getStageObjectBorderColor();
-const initialFontFamily = await getDefaultFontFamily();
 
 // ── 注册实体类型 ──────────────────────────────────────────────────────────────
 
@@ -220,8 +248,9 @@ const defaultData: UmlData = {
   className: "Class",
   attributes: "",
   methods: "",
-  borderColor: initialBorderColor,
-  fontFamily: initialFontFamily,
+  classType: "normal",
+  borderColor: cachedBorderColor,
+  fontFamily: cachedFontFamily,
 };
 
 const initLayout = calcUmlLayout(defaultData);
@@ -240,6 +269,26 @@ await prg.entity_registerType(
   Comlink.proxy(renderUmlClass),
 );
 
+// ── 辅助：更新实体数据和碰撞箱 ───────────────────────────────────────────────
+
+async function applyEntityData(entity: any, newData: UmlData): Promise<void> {
+  await entity.setCustomData(newData);
+  const newLayout = calcUmlLayout(newData);
+  const collisionBox = await entity.collisionBox;
+  const currentRect = await collisionBox.getRectangle();
+  const currentLoc = await currentRect.location;
+  const locX = await currentLoc.x;
+  const locY = await currentLoc.y;
+  entity.collisionBox = {
+    _: "CollisionBox",
+    shapes: [{
+      _: "Rectangle",
+      location: { _: "Vector", x: locX, y: locY },
+      size: { _: "Vector", x: newLayout.totalW, y: newLayout.totalH },
+    }],
+  } as any;
+}
+
 // ── 双击检测 + 分区编辑 ───────────────────────────────────────────────────────
 
 let lastClickUuid = "";
@@ -251,97 +300,125 @@ await prg.entity_onClick(
     const uuid: string = await payload.uuid;
     const now = Date.now();
 
-    // 双击检测
     const isDoubleClick = uuid === lastClickUuid && now - lastClickTime < DOUBLE_CLICK_MS;
     lastClickUuid = uuid;
     lastClickTime = now;
-
     if (!isDoubleClick) return;
 
-    // 获取当前数据
+    // customData 在 onClick payload 里是直接值，不需要 await
     const currentData: UmlData = payload.customData ?? {};
     const className: string = currentData.className ?? "Class";
     const attributes: string = currentData.attributes ?? "";
     const methods: string = currentData.methods ?? "";
+    const classType: ClassType = currentData.classType ?? "normal";
 
-    // 获取最新主题色和字体
-    const borderColor = await getStageObjectBorderColor();
-    const fontFamily = await getDefaultFontFamily();
+    // 使用缓存的颜色和字体，避免跨线程延迟
+    const borderColor = cachedBorderColor;
+    const fontFamily = cachedFontFamily;
 
-    // 计算当前布局，判断点击区域
-    const umlData: UmlData = { className, attributes, methods, borderColor, fontFamily };
+    const umlData: UmlData = { className, attributes, methods, classType, borderColor, fontFamily };
     const layout = calcUmlLayout(umlData);
-
-    // relativeWorldY 是相对于实体左上角的 Y 坐标
     const relY: number = await payload.relativeWorldY;
 
     let newData: UmlData;
 
     if (relY < layout.classNameH) {
-      // 点击了类名区域
       const newClassName = await prg.dialog_input("编辑类名", "", {
         defaultValue: className,
         placeholder: "输入类名...",
         multiline: false,
       });
       if (newClassName === undefined) return;
-      newData = { className: newClassName || "Class", attributes, methods, borderColor, fontFamily };
+      newData = { className: newClassName || "Class", attributes, methods, classType, borderColor, fontFamily };
     } else if (relY < layout.classNameH + layout.attributesH) {
-      // 点击了属性区域
       const newAttributes = await prg.dialog_input("编辑属性", "每行一个属性，例如：\n- name: String\n- age: int", {
         defaultValue: attributes,
         placeholder: "输入属性，每行一个...",
         multiline: true,
       });
       if (newAttributes === undefined) return;
-      newData = { className, attributes: newAttributes, methods, borderColor, fontFamily };
+      newData = { className, attributes: newAttributes, methods, classType, borderColor, fontFamily };
     } else {
-      // 点击了方法区域
       const newMethods = await prg.dialog_input("编辑方法", "每行一个方法，例如：\n+ getName(): String\n+ setAge(age: int): void", {
         defaultValue: methods,
         placeholder: "输入方法，每行一个...",
         multiline: true,
       });
       if (newMethods === undefined) return;
-      newData = { className, attributes, methods: newMethods, borderColor, fontFamily };
+      newData = { className, attributes, methods: newMethods, classType, borderColor, fontFamily };
     }
 
-    // 找到实体并更新
     const project = await prg.tabs_getCurrentProject();
     if (!project) return;
-
     const stageManager = await project.stageManager;
     const entities: any[] = await (stageManager.getEntitiesByUUIDs([uuid]) as any);
     if (!entities || entities.length === 0) return;
-
     const entity = entities[0];
     if (!entity) return;
-
-    // 更新 customData（触发重渲染）
-    await entity.setCustomData(newData);
-
-    // 重新计算布局并更新 collisionBox
-    const newLayout = calcUmlLayout(newData);
-
-    // 获取当前位置（保持不变）
-    const collisionBox = await entity.collisionBox;
-    const currentRect = await collisionBox.getRectangle();
-    const currentLoc = await currentRect.location;
-    const locX = await currentLoc.x;
-    const locY = await currentLoc.y;
-
-    entity.collisionBox = {
-      _: "CollisionBox",
-      shapes: [{
-        _: "Rectangle",
-        location: { _: "Vector", x: locX, y: locY },
-        size: { _: "Vector", x: newLayout.totalW, y: newLayout.totalH },
-      }],
-    } as any;
+    await applyEntityData(entity, newData);
   }),
 );
 
-// ── 注册快捷键（创建 UML 类图实体） ──────────────────────────────────────────
+// ── 辅助：获取选中的 uml-class 实体 uuid 列表 ────────────────────────────────
+
+async function getSelectedUmlUuids(): Promise<string[]> {
+  const project = await prg.tabs_getCurrentProject();
+  if (!project) return [];
+  const stageManager = await project.stageManager;
+  const selected: any[] = await (stageManager.getSelectedEntities() as any);
+  if (!selected || selected.length === 0) return [];
+
+  const umlUuids: string[] = [];
+  for (let i = 0; i < selected.length; i++) {
+    try {
+      const typeName: string = await selected[i].typeName;
+      if (typeName === "uml-class") {
+        const uuid: string = await selected[i].uuid;
+        umlUuids.push(uuid);
+      }
+    } catch { /* 非 ExtensionEntity，跳过 */ }
+  }
+  return umlUuids;
+}
+
+/** 对选中的 uml-class 实体批量切换 classType */
+async function convertSelectedToType(newClassType: ClassType): Promise<void> {
+  const umlUuids = await getSelectedUmlUuids();
+  if (umlUuids.length === 0) {
+    await prg.toast_warning("请先选中一个 UML 类图实体");
+    return;
+  }
+
+  // 直接使用缓存，不重新请求主题，避免延迟
+  const borderColor = cachedBorderColor;
+  const fontFamily = cachedFontFamily;
+
+  const project = await prg.tabs_getCurrentProject();
+  if (!project) return;
+  const stageManager = await project.stageManager;
+  const entities: any[] = await (stageManager.getEntitiesByUUIDs(umlUuids) as any);
+  if (!entities || entities.length === 0) return;
+
+  for (const entity of entities) {
+    if (!entity) continue;
+    const cd = await entity.customData;
+    const cur: UmlData = cd ?? {};
+    const newData: UmlData = {
+      className:  cur.className  ?? "Class",
+      attributes: cur.attributes ?? "",
+      methods:    cur.methods    ?? "",
+      classType:  newClassType,
+      borderColor,
+      fontFamily,
+    };
+    await applyEntityData(entity, newData);
+  }
+
+  const label = newClassType === "normal" ? "普通类" : newClassType === "abstract" ? "抽象类" : "接口";
+  await prg.toast_success(`已转换为${label}（共 ${entities.length} 个）`);
+}
+
+// ── 注册快捷键 ────────────────────────────────────────────────────────────────
 
 async function getViewCenterLocation(): Promise<{ x: number; y: number }> {
   const project = await prg.tabs_getCurrentProject();
@@ -351,21 +428,51 @@ async function getViewCenterLocation(): Promise<{ x: number; y: number }> {
   return { x: await loc.x, y: await loc.y };
 }
 
+// 创建 UML 类图
 await prg.keybinds_register(
   "create-uml-class",
   { $lucide: "RectangleHorizontal" },
   "m u c",
   Comlink.proxy(async () => {
     const loc = await getViewCenterLocation();
-    const borderColor = await getStageObjectBorderColor();
-    const fontFamily = await getDefaultFontFamily();
     await prg.entity_create(
       "uml-class",
-      { className: "Class", attributes: "", methods: "", borderColor, fontFamily },
+      {
+        className: "Class",
+        attributes: "",
+        methods: "",
+        classType: "normal",
+        borderColor: cachedBorderColor,
+        fontFamily: cachedFontFamily,
+      },
       loc,
     );
     await prg.toast_success("已创建 UML 类图（双击各区域编辑内容）");
   }),
+);
+
+// 转换为普通类
+await prg.keybinds_register(
+  "convert-uml-to-normal",
+  { $lucide: "Square" },
+  "m u 1",
+  Comlink.proxy(async () => { await convertSelectedToType("normal"); }),
+);
+
+// 转换为抽象类
+await prg.keybinds_register(
+  "convert-uml-to-abstract",
+  { $lucide: "SquareDashedBottom" },
+  "m u 2",
+  Comlink.proxy(async () => { await convertSelectedToType("abstract"); }),
+);
+
+// 转换为接口
+await prg.keybinds_register(
+  "convert-uml-to-interface",
+  { $lucide: "SquareDashed" },
+  "m u 3",
+  Comlink.proxy(async () => { await convertSelectedToType("interface"); }),
 );
 
 export {};
