@@ -10,9 +10,9 @@
     "typescript": "^6.0.3"
   },
   "scripts": {
-    "build": "extprg build",
+    "build": "extprg build && cp icon.png dist/icon.png",
     "dev": "extprg dev",
-    "package": "extprg package",
+    "package": "npm run build && extprg package",
     "install:ext": "extprg install"
   }
 }
