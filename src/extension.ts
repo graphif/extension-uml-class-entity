@@ -488,4 +488,451 @@ await prg.keybinds_register(
   Comlink.proxy(async () => { await convertSelectedToType("interface"); }),
 );
 
+// ── PlantUML 解析与生成 ───────────────────────────────────────────────────────
+
+/**
+ * PlantUML 解析结果：一个类/接口的定义
+ */
+interface PlantUmlClass {
+  name: string;
+  classType: ClassType;
+  attributes: string[];
+  methods: string[];
+}
+
+/**
+ * PlantUML 解析结果：一条连线
+ */
+interface PlantUmlEdge {
+  from: string;
+  to: string;
+  lineType: "solid" | "dashed";
+  /** target 端箭头类型，对应 project-graph 的 arrowType 字段 */
+  arrowType: string;
+  /** 连线上的文字标签 */
+  label: string;
+}
+
+/**
+ * PlantUML 解析结果
+ */
+interface PlantUmlParseResult {
+  classes: PlantUmlClass[];
+  edges: PlantUmlEdge[];
+}
+
+/**
+ * 解析 PlantUML 类图代码
+ * 支持：
+ *   class / abstract class / abstract / interface 声明
+ *   类体 { ... } 中的属性和方法（以 () 结尾为方法，否则为属性）
+ *   连线：
+ *     A --|> B   实线继承（空心三角箭头）
+ *     A ..|> B   虚线实现（空心三角箭头）
+ *     A --> B    实线依赖/关联（燕尾箭头）
+ *     A ..> B    虚线依赖（燕尾箭头）
+ *     A --* B    实线组合（实心菱形，在 source 端）
+ *     A --o B    实线聚合（空心菱形，在 source 端）
+ *     A -- B     实线关联（燕尾箭头）
+ *     A .. B     虚线关联（燕尾箭头）
+ *     A <|-- B   反向继承（等价于 B --|> A）
+ *     A <|.. B   反向实现（等价于 B ..|> A）
+ *     A --> B : label  带标签的连线
+ */
+function parsePlantUml(code: string): PlantUmlParseResult {
+  const classes: PlantUmlClass[] = [];
+  const edges: PlantUmlEdge[] = [];
+
+  // 去掉 @startuml / @enduml 包裹
+  const lines = code
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith("'") && !l.startsWith("@"));
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // ── 类/接口声明 ──────────────────────────────────────────────────────────
+    // 匹配：[abstract] class Name [extends/implements ...] [{]
+    //       abstract Name [{]
+    //       interface Name [{]
+    const classMatch = line.match(
+      /^(abstract\s+class|abstract|interface|class)\s+([\w$]+)(?:\s+(?:extends|implements)\s+[\w$,\s]+)?(\s*\{)?/,
+    );
+    if (classMatch) {
+      const keyword = classMatch[1].trim();
+      const name = classMatch[2];
+      let classType: ClassType = "normal";
+      if (keyword === "interface") classType = "interface";
+      else if (keyword === "abstract" || keyword === "abstract class") classType = "abstract";
+
+      const attributes: string[] = [];
+      const methods: string[] = [];
+
+      // 如果同行有 { 或者下一行有 {，则解析类体
+      const hasBrace = classMatch[3] !== undefined || (i + 1 < lines.length && lines[i + 1].trim() === "{");
+      if (hasBrace) {
+        if (!classMatch[3]) i++; // 跳过单独的 { 行
+        i++;
+        while (i < lines.length && lines[i] !== "}") {
+          const member = lines[i].trim();
+          if (member.length > 0 && !member.startsWith("'")) {
+            // 去掉访问修饰符前缀（+/-/#/~）
+            const cleanMember = member.replace(/^[+\-#~]\s*/, "");
+            // 判断是方法还是属性：包含 () 的是方法
+            if (cleanMember.includes("(")) {
+              methods.push(member);
+            } else {
+              attributes.push(member);
+            }
+          }
+          i++;
+        }
+      }
+
+      classes.push({ name, classType, attributes, methods });
+      i++;
+      continue;
+    }
+
+    // ── 连线声明 ─────────────────────────────────────────────────────────────
+    // 支持格式：A <关系符> B [: label]
+    // 关系符模式（从左到右）：
+    //   --|>  ..|>  -->  ..>  --*  --o  --  ..  <|--  <|..  <--  <..  *--  o--
+    // 通用正则：捕获 from、关系符、to、可选label
+    const edgeMatch = line.match(
+      /^([\w$]+)\s*((?:<\|?|[<>*o])?(?:--|\.\.)(?:[|>*o]?>?))\s*([\w$]+)(?:\s*:\s*(.+))?$/,
+    );
+    if (edgeMatch) {
+      const rawFrom = edgeMatch[1];
+      const rel = edgeMatch[2];
+      const rawTo = edgeMatch[3];
+      const rawLabel = edgeMatch[4]?.trim() ?? "";
+
+      // 判断线型：含 .. 为虚线，含 -- 为实线
+      const lineType: "solid" | "dashed" = rel.includes("..") ? "dashed" : "solid";
+
+      let from = rawFrom;
+      let to = rawTo;
+      let arrowType = "default";
+
+      if (rel.includes("<|") || rel.includes("|>")) {
+        // 继承/泛化 (--|>) 或 实现 (..|>) → 空心三角箭头
+        if (rel.startsWith("<|")) {
+          from = rawTo;
+          to = rawFrom;
+        }
+        arrowType = "hollow-triangle";
+      } else if (rel.includes("*")) {
+        // 组合 (--*) → 实心菱形（在 source 端）
+        if (rel.startsWith("*")) {
+          from = rawTo;
+          to = rawFrom;
+        }
+        arrowType = "filled-diamond";
+      } else if (rel.includes("o")) {
+        // 聚合 (--o) → 空心菱形（在 source 端）
+        if (rel.startsWith("o")) {
+          from = rawTo;
+          to = rawFrom;
+        }
+        arrowType = "hollow-diamond";
+      } else if (rel.includes("<") || rel.includes(">")) {
+        // 依赖/关联（带箭头）→ 燕尾箭头
+        if (rel.startsWith("<")) {
+          from = rawTo;
+          to = rawFrom;
+        }
+        arrowType = "default";
+      } else {
+        // 纯 -- 或 .. → 燕尾箭头
+        arrowType = "default";
+      }
+
+      // 只使用用户手动写的标签，不自动生成语义文字
+      const label = rawLabel;
+      edges.push({ from, to, lineType, arrowType, label });
+      i++;
+      continue;
+    }
+
+    i++;
+  }
+
+  return { classes, edges };
+}
+
+/**
+ * 验证解析结果，返回错误信息列表（空数组表示无错误）
+ */
+function validatePlantUml(result: PlantUmlParseResult, originalCode: string): string[] {
+  const errors: string[] = [];
+
+  if (result.classes.length === 0 && result.edges.length === 0) {
+    errors.push("未能解析出任何类或连线，请检查代码格式。");
+    errors.push("支持的格式示例：");
+    errors.push("  class Animal { }");
+    errors.push("  abstract class Shape { }");
+    errors.push("  interface Drawable { }");
+    errors.push("  Dog --|> Animal");
+    return errors;
+  }
+
+  // 检查连线中引用的类是否都已定义
+  const classNames = new Set(result.classes.map((c) => c.name));
+  for (const edge of result.edges) {
+    if (!classNames.has(edge.from)) {
+      errors.push(`连线引用了未定义的类：「${edge.from}」（在 "${edge.from} → ${edge.to}" 中）`);
+    }
+    if (!classNames.has(edge.to)) {
+      errors.push(`连线引用了未定义的类：「${edge.to}」（在 "${edge.from} → ${edge.to}" 中）`);
+    }
+  }
+
+  return errors;
+}
+
+/**
+ * 根据解析结果在舞台上生成节点和连线
+ */
+async function generateFromPlantUml(result: PlantUmlParseResult): Promise<void> {
+  const project = await prg.tabs_getCurrentProject();
+  if (!project) {
+    await prg.toast_error("没有打开的项目");
+    return;
+  }
+
+  const camera = await project.camera;
+  const camLoc = await camera.location;
+  const centerX: number = await camLoc.x;
+  const centerY: number = await camLoc.y;
+
+  const borderColor = cachedBorderColor;
+  const fontFamily = cachedFontFamily;
+
+  // ── 1. 布局计算：用实际尺寸排列网格 ──────────────────────────────────────
+  const COLS = Math.max(1, Math.ceil(Math.sqrt(result.classes.length)));
+  const H_GAP = 80;
+  const V_GAP = 60;
+
+  // 预先计算每个节点的真实布局尺寸
+  const layouts: SectionLayout[] = result.classes.map((cls) =>
+    calcUmlLayout({
+      className: cls.name,
+      attributes: cls.attributes.join("\n"),
+      methods: cls.methods.join("\n"),
+      classType: cls.classType,
+      borderColor,
+      fontFamily,
+    }),
+  );
+
+  // 每列最大宽度、每行最大高度
+  const colMaxW: number[] = [];
+  const rowMaxH: number[] = [];
+  for (let idx = 0; idx < result.classes.length; idx++) {
+    const col = idx % COLS;
+    const row = Math.floor(idx / COLS);
+    colMaxW[col] = Math.max(colMaxW[col] ?? 0, layouts[idx].totalW);
+    rowMaxH[row] = Math.max(rowMaxH[row] ?? 0, layouts[idx].totalH);
+  }
+
+  const colStartX: number[] = [];
+  let accX = 0;
+  for (let c = 0; c < COLS; c++) {
+    colStartX[c] = accX;
+    accX += (colMaxW[c] ?? 0) + H_GAP;
+  }
+  const totalW = accX - H_GAP;
+
+  const ROWS = Math.ceil(result.classes.length / COLS);
+  const rowStartY: number[] = [];
+  let accY = 0;
+  for (let r = 0; r < ROWS; r++) {
+    rowStartY[r] = accY;
+    accY += (rowMaxH[r] ?? 0) + V_GAP;
+  }
+  const totalH = accY - V_GAP;
+
+  const startX = centerX - totalW / 2;
+  const startY = centerY - totalH / 2;
+
+  // ── 2. 创建节点，记录 name → uuid ─────────────────────────────────────────
+  const uuidMap = new Map<string, string>();
+  const stageManager = await project.stageManager;
+
+  for (let idx = 0; idx < result.classes.length; idx++) {
+    const cls = result.classes[idx];
+    const col = idx % COLS;
+    const row = Math.floor(idx / COLS);
+    const x = startX + colStartX[col];
+    const y = startY + rowStartY[row];
+
+    const data: UmlData = {
+      className: cls.name,
+      attributes: cls.attributes.join("\n"),
+      methods: cls.methods.join("\n"),
+      classType: cls.classType,
+      borderColor,
+      fontFamily,
+    };
+
+    // 创建实体
+    const entity = await prg.entity_create("uml-class", data, { x, y });
+    const uuid: string = await entity.uuid;
+    uuidMap.set(cls.name, uuid);
+
+    // 立即修正碰撞箱为实际尺寸（解决"字体扁"问题）
+    const layout = layouts[idx];
+    entity.collisionBox = {
+      _: "CollisionBox",
+      shapes: [{
+        _: "Rectangle",
+        location: { _: "Vector", x, y },
+        size: { _: "Vector", x: layout.totalW, y: layout.totalH },
+      }],
+    } as any;
+  }
+
+  // ── 3. 创建连线 ───────────────────────────────────────────────────────────
+  // 策略：传入带 unknown=true 的轻量对象，主线程的 updateReferences() 会
+  // 自动把它替换为真实的 ConnectableEntity 实例。
+  // isConnectable 只检查 fromNode.uuid 是否存在于 stage，不检查类型。
+
+  for (const edge of result.edges) {
+    const fromUuid = uuidMap.get(edge.from);
+    const toUuid = uuidMap.get(edge.to);
+    if (!fromUuid || !toUuid) continue;
+
+    // 构造 unknown 占位对象（主线程 updateReferences 会替换为真实实体）
+    const fromPlaceholder = { uuid: fromUuid, unknown: true } as any;
+    const toPlaceholder = { uuid: toUuid, unknown: true } as any;
+
+    // 记录连线前的边数量
+    const edgesBefore: any[] = await (stageManager.getLineEdges() as any);
+    const countBefore = edgesBefore ? edgesBefore.length : 0;
+
+    // 创建连线（主线程会通过 uuid 找到真实实体并连接）
+    await stageManager.connectEntity(fromPlaceholder, toPlaceholder);
+
+    // 获取新创建的边
+    const edgesAfter: any[] = await (stageManager.getLineEdges() as any);
+    if (!edgesAfter || edgesAfter.length <= countBefore) continue;
+
+    const newEdge = edgesAfter[edgesAfter.length - 1];
+    if (!newEdge) continue;
+
+    // 设置线型
+    newEdge.lineType = edge.lineType;
+    // 设置箭头类型
+    newEdge.arrowType = edge.arrowType;
+
+    // 设置标签
+    if (edge.label) {
+      await newEdge.rename(edge.label);
+    }
+  }
+
+  const nodeCount = result.classes.length;
+  const edgeCount = result.edges.length;
+  await prg.toast_success(
+    `PlantUML 导入成功：${nodeCount} 个类/接口，${edgeCount} 条连线`,
+  );
+}
+
+// ── 注册 PlantUML 导入快捷键 ──────────────────────────────────────────────────
+
+await prg.keybinds_register(
+  "import-from-plantuml",
+  { $lucide: "FileCode2" },
+  "m u p",
+  Comlink.proxy(async () => {
+    const inputCode = await prg.dialog_input(
+      "从 PlantUML 生成 UML 类图",
+      [
+        "支持的语法：",
+        "  class ClassName { }",
+        "  abstract class / abstract ClassName { }",
+        "  interface ClassName { }",
+        "  类体中：属性（无括号）/ 方法（含括号）",
+        "",
+        "连线类型：",
+        "  A --|> B   继承（实线 + 空心三角）",
+        "  A ..|> B   实现（虚线 + 空心三角）",
+        "  A --> B    依赖/关联（实线 + 燕尾箭头）",
+        "  A ..> B    依赖（虚线 + 燕尾箭头）",
+        "  A --* B    组合（实线 + 实心菱形）",
+        "  A --o B    聚合（实线 + 空心菱形）",
+        "  A -- B     关联（实线）",
+        "  A .. B     关联（虚线）",
+        "  A --> B : label  带标签的连线",
+      ].join("\n"),
+      {
+        defaultValue: [
+          "@startuml",
+          "interface Drawable {",
+          "  + draw(): void",
+          "}",
+          "",
+          "abstract class Shape {",
+          "  - color: String",
+          "  + getArea(): double",
+          "}",
+          "",
+          "class Circle {",
+          "  - radius: double",
+          "  + getArea(): double",
+          "}",
+          "",
+          "class Rectangle {",
+          "  - width: double",
+          "  - height: double",
+          "  + getArea(): double",
+          "}",
+          "",
+          "Shape ..|> Drawable",
+          "Circle --|> Shape",
+          "Rectangle --|> Shape",
+          "@enduml",
+        ].join("\n"),
+        placeholder: "在此输入 PlantUML 类图代码...",
+        multiline: true,
+      },
+    );
+
+    if (inputCode === undefined) return; // 用户取消
+
+    const trimmed = inputCode.trim();
+    if (!trimmed) {
+      await prg.toast_warning("输入内容为空");
+      return;
+    }
+
+    // 解析
+    let parseResult: PlantUmlParseResult;
+    try {
+      parseResult = parsePlantUml(trimmed);
+    } catch (e: any) {
+      await prg.toast_error(`解析失败：${e?.message ?? String(e)}`);
+      return;
+    }
+
+    // 验证
+    const errors = validatePlantUml(parseResult, trimmed);
+    if (errors.length > 0) {
+      const msg = errors.join("\n");
+      await prg.dialog_copy("PlantUML 解析错误", msg);
+      return;
+    }
+
+    // 生成
+    try {
+      await generateFromPlantUml(parseResult);
+    } catch (e: any) {
+      await prg.toast_error(`生成失败：${e?.message ?? String(e)}`);
+    }
+  }),
+);
+
 export {};
